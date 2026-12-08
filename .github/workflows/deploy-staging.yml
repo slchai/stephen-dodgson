@@ -1,0 +1,96 @@
+name: Deploy staging
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26.14
+          cache: npm
+
+      - name: Install and build
+        env:
+          WORDPRESS_API_URL: https://cmsstephendodgson.intune.co.uk/wp-json/wp/v2
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check deployment secrets
+        env:
+          CPANEL_SSH_HOST: ${{ secrets.CPANEL_SSH_HOST }}
+          CPANEL_SSH_USER: ${{ secrets.CPANEL_SSH_USER }}
+          CPANEL_SSH_PORT: ${{ secrets.CPANEL_SSH_PORT || '22' }}
+          CPANEL_SSH_PRIVATE_KEY: ${{ secrets.CPANEL_SSH_PRIVATE_KEY }}
+          CPANEL_KNOWN_HOSTS: ${{ secrets.CPANEL_KNOWN_HOSTS }}
+          CPANEL_APP_ROOT: ${{ secrets.CPANEL_APP_ROOT }}
+          CPANEL_NODE_ENV: ${{ secrets.CPANEL_NODE_ENV }}
+        run: |
+          for name in CPANEL_SSH_HOST CPANEL_SSH_USER CPANEL_SSH_PRIVATE_KEY CPANEL_KNOWN_HOSTS CPANEL_APP_ROOT CPANEL_NODE_ENV; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing GitHub Actions secret: $name"
+              exit 1
+            fi
+          done
+
+      - name: Configure SSH
+        env:
+          CPANEL_SSH_PRIVATE_KEY: ${{ secrets.CPANEL_SSH_PRIVATE_KEY }}
+          CPANEL_KNOWN_HOSTS: ${{ secrets.CPANEL_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$CPANEL_SSH_PRIVATE_KEY" > "$HOME/.ssh/staging_deploy_key"
+          printf '%s\n' "$CPANEL_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/staging_deploy_key" "$HOME/.ssh/known_hosts"
+
+      - name: Upload the build
+        env:
+          CPANEL_SSH_HOST: ${{ secrets.CPANEL_SSH_HOST }}
+          CPANEL_SSH_USER: ${{ secrets.CPANEL_SSH_USER }}
+          CPANEL_SSH_PORT: ${{ secrets.CPANEL_SSH_PORT || '22' }}
+          CPANEL_APP_ROOT: ${{ secrets.CPANEL_APP_ROOT }}
+        run: |
+          rsync -az --delete \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='node_modules/' \
+            --exclude='tmp/' \
+            --exclude='.env*' \
+            --exclude='*.zip' \
+            --exclude='sd-composition-catalogue/' \
+            --exclude='.next/cache/' \
+            -e "ssh -i $HOME/.ssh/staging_deploy_key -p $CPANEL_SSH_PORT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts" \
+            ./ "$CPANEL_SSH_USER@$CPANEL_SSH_HOST:$CPANEL_APP_ROOT/"
+
+      - name: Install production dependencies and restart Passenger
+        env:
+          CPANEL_SSH_HOST: ${{ secrets.CPANEL_SSH_HOST }}
+          CPANEL_SSH_USER: ${{ secrets.CPANEL_SSH_USER }}
+          CPANEL_SSH_PORT: ${{ secrets.CPANEL_SSH_PORT || '22' }}
+          CPANEL_APP_ROOT: ${{ secrets.CPANEL_APP_ROOT }}
+          CPANEL_NODE_ENV: ${{ secrets.CPANEL_NODE_ENV }}
+        run: |
+          printf -v remote_command 'source %q/bin/activate && cd %q && npm ci --omit=dev && mkdir -p tmp && touch tmp/restart.txt' "$CPANEL_NODE_ENV" "$CPANEL_APP_ROOT"
+          ssh -i "$HOME/.ssh/staging_deploy_key" \
+            -p "$CPANEL_SSH_PORT" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            "$CPANEL_SSH_USER@$CPANEL_SSH_HOST" \
+            "bash -lc $(printf '%q' "$remote_command")"
